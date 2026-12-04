@@ -89,9 +89,9 @@ func axisAngle(axis [3]float32, angle float32) quat {
 func (q quat) mat() mat4 {
 	x, y, z, w := q.x, q.y, q.z, q.w
 	return mat4{
-		1 - 2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w), 0,
-		2*(x*y-z*w), 1 - 2*(x*x+z*z), 2*(y*z+x*w), 0,
-		2*(x*z+y*w), 2*(y*z-x*w), 1 - 2*(x*x+y*y), 0,
+		1 - 2*(y*y+z*z), 2 * (x*y + z*w), 2 * (x*z - y*w), 0,
+		2 * (x*y - z*w), 1 - 2*(x*x+z*z), 2 * (y*z + x*w), 0,
+		2 * (x*z + y*w), 2 * (y*z - x*w), 1 - 2*(x*x+y*y), 0,
 		0, 0, 0, 1,
 	}
 }
@@ -134,4 +134,183 @@ func cross(a, b [3]float32) [3]float32 {
 func norm(v [3]float32) [3]float32 {
 	l := float32(math.Sqrt(float64(dot(v, v))))
 	return [3]float32{v[0] / l, v[1] / l, v[2] / l}
+}
+
+// The camera sits on this point and looks at the origin. The cube slides
+// on the glass in front of that camera, so it stays the same size as it moves.
+func cameraEye() [3]float32 { return [3]float32{1.8, 1.4, 2.6} }
+
+const (
+	cubeFovy = math.Pi / 4
+	cubeNear = 0.1
+	cubeFar  = 50
+
+	// spinScale multiplies the tumble. 1 is the speed the cube starts at.
+	spinScaleMin  = 0.2
+	spinScaleMax  = 4
+	spinScaleStep = 1.25
+
+	// cubeScale 1 is the size the cube starts at.
+	cubeScaleMin  = 0.3
+	cubeScaleStep = 1.12
+)
+
+// cameraAxes matches lookAt: right and up lie on the window, forward points
+// from the camera toward the origin.
+func cameraAxes() (right, up, forward [3]float32) {
+	forward = norm(sub([3]float32{}, cameraEye()))
+	right = norm(cross(forward, [3]float32{0, 1, 0}))
+	up = cross(right, forward)
+	return
+}
+
+func cameraDistance() float32 {
+	eye := cameraEye()
+	return float32(math.Sqrt(float64(dot(eye, eye))))
+}
+
+func translation(v [3]float32) mat4 {
+	return mat4{
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		v[0], v[1], v[2], 1,
+	}
+}
+
+func scaling(s float32) mat4 {
+	return mat4{
+		s, 0, 0, 0,
+		0, s, 0, 0,
+		0, 0, s, 0,
+		0, 0, 0, 1,
+	}
+}
+
+// adjustSpin steps the tumble faster or slower, and stops at a slowest and fastest.
+func adjustSpin(scale float32, faster bool) float32 {
+	if faster {
+		scale *= spinScaleStep
+		if scale > spinScaleMax {
+			return spinScaleMax
+		}
+		return scale
+	}
+	scale /= spinScaleStep
+	if scale < spinScaleMin {
+		return spinScaleMin
+	}
+	return scale
+}
+
+// adjustSize steps the cube bigger or smaller. cap is the largest size that
+// still fits in the window while the cube tumbles.
+func adjustSize(scale, cap float32, bigger bool) float32 {
+	if bigger {
+		scale *= cubeScaleStep
+		if scale > cap {
+			return cap
+		}
+		return scale
+	}
+	scale /= cubeScaleStep
+	if scale < cubeScaleMin {
+		return cubeScaleMin
+	}
+	return scale
+}
+
+// approachScale moves the drawn size toward the size the keys asked for.
+// One frame only covers part of the gap, so the cube eases instead of popping.
+func approachScale(current, target, dt float32) float32 {
+	if current <= 0 {
+		return target
+	}
+	if float32(math.Abs(float64(current-target))) < 0.0001 {
+		return target
+	}
+	// tau is the catch-up time. A smaller number finishes the change sooner.
+	const tau = 0.12
+	blend := 1 - math.Exp(float64(-dt/tau))
+	if blend > 1 {
+		blend = 1
+	}
+	ratio := float64(target / current)
+	return current * float32(math.Pow(ratio, blend))
+}
+
+func mulPoint(m mat4, v [3]float32) [3]float32 {
+	return [3]float32{
+		m[0]*v[0] + m[4]*v[1] + m[8]*v[2] + m[12],
+		m[1]*v[0] + m[5]*v[1] + m[9]*v[2] + m[13],
+		m[2]*v[0] + m[6]*v[1] + m[10]*v[2] + m[14],
+	}
+}
+
+func cubeCorners() [8][3]float32 {
+	s := float32(0.5)
+	var corners [8][3]float32
+	i := 0
+	for _, x := range []float32{-s, s} {
+		for _, y := range []float32{-s, s} {
+			for _, z := range []float32{-s, s} {
+				corners[i] = [3]float32{x, y, z}
+				i++
+			}
+		}
+	}
+	return corners
+}
+
+// maxCubeScale is the largest size that still fits while the cube tumbles,
+// with a little room left so it can keep bouncing.
+func maxCubeScale(aspect float32) float32 {
+	const margin = 0.92
+	focal := float32(1 / math.Tan(float64(cubeFovy)/2))
+	tighter := aspect
+	if tighter > 1 {
+		tighter = 1
+	}
+	k := margin * tighter / focal
+	halfDiag := float32(math.Sqrt(0.75))
+	rMax := k * cameraDistance() / float32(math.Sqrt(float64(1+k*k)))
+	return rMax / halfDiag
+}
+
+// screenLimits is how far the cube's center may travel along the window
+// (x to the right, y up) before a corner touches the edge. The spin and the
+// size both change the cube's outline, so the limits change with them.
+func screenLimits(rot mat4, scale, aspect, eyeDist, fovy float32) (xMin, xMax, yMin, yMax float32) {
+	right, up, forward := cameraAxes()
+	focal := float32(1 / math.Tan(float64(fovy)/2))
+	xMin, yMin = float32(math.Inf(-1)), float32(math.Inf(-1))
+	xMax, yMax = float32(math.Inf(1)), float32(math.Inf(1))
+	for _, corner := range cubeCorners() {
+		world := mulPoint(rot, corner)
+		world[0] *= scale
+		world[1] *= scale
+		world[2] *= scale
+		rx := dot(right, world)
+		ry := dot(up, world)
+		// denom is the corner's depth. Larger means it projects smaller.
+		denom := eyeDist - (-dot(forward, world))
+		if denom < 0.001 {
+			continue
+		}
+		limX := aspect / focal * denom
+		limY := denom / focal
+		if low := -limX - rx; low > xMin {
+			xMin = low
+		}
+		if high := limX - rx; high < xMax {
+			xMax = high
+		}
+		if low := -limY - ry; low > yMin {
+			yMin = low
+		}
+		if high := limY - ry; high < yMax {
+			yMax = high
+		}
+	}
+	return
 }

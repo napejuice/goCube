@@ -1,6 +1,6 @@
 //go:build wayland && vulkan
 
-// A colored cube spinning in a window, drawn with Vulkan on Wayland.
+// A colored cube tumbling and bouncing in a window, drawn with Vulkan on Wayland.
 //
 //	go run -tags wayland,vulkan .
 package main
@@ -33,7 +33,8 @@ func main() {
 	a.setupMotion()
 	a.init()
 	defer a.shutdown()
-	fmt.Println("A window titled \"goCube\" should be on screen. The cube tumbles, and its faces change color every 3 seconds. Close the window, or press Esc, to quit.")
+	fmt.Println("A window titled \"goCube\" should be on screen. The cube tumbles and bounces around the window, and its faces change color every 3 seconds.")
+	fmt.Println("Up and Down change how fast it tumbles. Left makes it smaller, Right makes it bigger. Esc quits.")
 	a.loop()
 }
 
@@ -59,33 +60,38 @@ type app struct {
 	depthView    vk.ImageView
 	framebuffers []vk.Framebuffer
 
-	renderPass  vk.RenderPass
-	pipeline    vk.Pipeline
-	pipeLayout  vk.PipelineLayout
-	descLayout  vk.DescriptorSetLayout
-	descPool    vk.DescriptorPool
-	descSet     vk.DescriptorSet
-	vertBuf     vk.Buffer
-	vertMem     vk.DeviceMemory
-	indexBuf    vk.Buffer
-	indexMem    vk.DeviceMemory
-	indexCount  uint32
-	uniformBuf  vk.Buffer
-	uniformMem  vk.DeviceMemory
-	uniformPtr  unsafe.Pointer
-	rng         *rand.Rand
-	orient      quat
-	omega       [3]float32
-	target      [3]float32
-	nextSpin    time.Time
-	colors      [6][4]float32
-	nextColor   time.Time
-	lastFrame   time.Time
-	cmdPool     vk.CommandPool
-	cmds        []vk.CommandBuffer
-	imageReady  vk.Semaphore
-	drawDone    vk.Semaphore
-	frameFence  vk.Fence
+	renderPass vk.RenderPass
+	pipeline   vk.Pipeline
+	pipeLayout vk.PipelineLayout
+	descLayout vk.DescriptorSetLayout
+	descPool   vk.DescriptorPool
+	descSet    vk.DescriptorSet
+	vertBuf    vk.Buffer
+	vertMem    vk.DeviceMemory
+	indexBuf   vk.Buffer
+	indexMem   vk.DeviceMemory
+	indexCount uint32
+	uniformBuf vk.Buffer
+	uniformMem vk.DeviceMemory
+	uniformPtr unsafe.Pointer
+	rng        *rand.Rand
+	orient     quat
+	omega      [3]float32
+	target     [3]float32
+	nextSpin   time.Time
+	pos        [2]float32 // center of the cube, right and up along the window
+	vel        [2]float32
+	spinScale  float32
+	cubeScale  float32 // size drawn this frame
+	sizeTarget float32 // size the arrow keys asked for
+	colors     [6][4]float32
+	nextColor  time.Time
+	lastFrame  time.Time
+	cmdPool    vk.CommandPool
+	cmds       []vk.CommandBuffer
+	imageReady vk.Semaphore
+	drawDone   vk.Semaphore
+	frameFence vk.Fence
 }
 
 func (a *app) init() {
@@ -102,16 +108,12 @@ func (a *app) init() {
 
 	glfw.WindowHint(glfw.ClientAPI, glfw.NoAPI)
 	glfw.WindowHint(glfw.Resizable, glfw.True)
-	win, err := glfw.CreateWindow(960, 720, "goCube", nil, nil)
+	win, err := glfw.CreateWindow(1280, 720, "goCube", nil, nil)
 	if err != nil {
 		fatal(err.Error())
 	}
 	a.window = win
-	win.SetKeyCallback(func(w *glfw.Window, key glfw.Key, _ int, action glfw.Action, _ glfw.ModifierKey) {
-		if key == glfw.KeyEscape && action == glfw.Press {
-			w.SetShouldClose(true)
-		}
-	})
+	win.SetKeyCallback(a.onKey)
 	win.SetFramebufferSizeCallback(func(_ *glfw.Window, _, _ int) { a.resized = true })
 	// Give the compositor a chance to hand the window a real surface.
 	glfw.PollEvents()
@@ -390,14 +392,14 @@ func (a *app) makeView(image vk.Image, format vk.Format, aspect vk.ImageAspectFl
 func (a *app) createRenderPass() {
 	attachments := []vk.AttachmentDescription{
 		{
-			Format:        a.format,
-			Samples:       vk.SampleCount1Bit,
-			LoadOp:        vk.AttachmentLoadOpClear,
-			StoreOp:       vk.AttachmentStoreOpStore,
-			StencilLoadOp: vk.AttachmentLoadOpDontCare,
+			Format:         a.format,
+			Samples:        vk.SampleCount1Bit,
+			LoadOp:         vk.AttachmentLoadOpClear,
+			StoreOp:        vk.AttachmentStoreOpStore,
+			StencilLoadOp:  vk.AttachmentLoadOpDontCare,
 			StencilStoreOp: vk.AttachmentStoreOpDontCare,
-			InitialLayout: vk.ImageLayoutUndefined,
-			FinalLayout:   vk.ImageLayoutPresentSrc,
+			InitialLayout:  vk.ImageLayoutUndefined,
+			FinalLayout:    vk.ImageLayoutPresentSrc,
 		},
 		{
 			Format:         vk.FormatD32Sfloat,
@@ -543,18 +545,24 @@ func (a *app) createDescriptors() {
 	pipeLayout := vk.PipelineLayoutCreateInfo{
 		SType: vk.StructureTypePipelineLayoutCreateInfo, SetLayoutCount: 1, PSetLayouts: []vk.DescriptorSetLayout{a.descLayout},
 	}
-	store(&a.pipeLayout, func(p *vk.PipelineLayout) { check(vk.CreatePipelineLayout(a.device, &pipeLayout, nil, p), "CreatePipelineLayout") })
+	store(&a.pipeLayout, func(p *vk.PipelineLayout) {
+		check(vk.CreatePipelineLayout(a.device, &pipeLayout, nil, p), "CreatePipelineLayout")
+	})
 
 	poolSize := []vk.DescriptorPoolSize{{Type: vk.DescriptorTypeUniformBuffer, DescriptorCount: 1}}
 	pool := vk.DescriptorPoolCreateInfo{
 		SType: vk.StructureTypeDescriptorPoolCreateInfo, MaxSets: 1, PoolSizeCount: 1, PPoolSizes: poolSize,
 	}
-	store(&a.descPool, func(p *vk.DescriptorPool) { check(vk.CreateDescriptorPool(a.device, &pool, nil, p), "CreateDescriptorPool") })
+	store(&a.descPool, func(p *vk.DescriptorPool) {
+		check(vk.CreateDescriptorPool(a.device, &pool, nil, p), "CreateDescriptorPool")
+	})
 	alloc := vk.DescriptorSetAllocateInfo{
 		SType: vk.StructureTypeDescriptorSetAllocateInfo, DescriptorPool: a.descPool, DescriptorSetCount: 1,
 		PSetLayouts: []vk.DescriptorSetLayout{a.descLayout},
 	}
-	store(&a.descSet, func(p *vk.DescriptorSet) { check(vk.AllocateDescriptorSets(a.device, &alloc, p), "AllocateDescriptorSets") })
+	store(&a.descSet, func(p *vk.DescriptorSet) {
+		check(vk.AllocateDescriptorSets(a.device, &alloc, p), "AllocateDescriptorSets")
+	})
 	bufInfo := []vk.DescriptorBufferInfo{{Buffer: a.uniformBuf, Range: vk.DeviceSize(unsafe.Sizeof(frameUniforms{}))}}
 	write := []vk.WriteDescriptorSet{{
 		SType: vk.StructureTypeWriteDescriptorSet, DstSet: a.descSet, DescriptorCount: 1,
@@ -638,7 +646,7 @@ func (a *app) draw() {
 	if res != vk.Success && res != vk.Suboptimal {
 		check(res, "AcquireNextImage")
 	}
-	a.writeRotation()
+	a.writeFrame()
 	check(vk.ResetFences(a.device, 1, []vk.Fence{a.frameFence}), "ResetFences")
 	waitStage := []vk.PipelineStageFlags{vk.PipelineStageFlags(vk.PipelineStageColorAttachmentOutputBit)}
 	submit := []vk.SubmitInfo{{
@@ -666,7 +674,53 @@ func (a *app) setupMotion() {
 	a.lastFrame = time.Now()
 	a.pickSpin()
 	a.omega = a.target
+	a.pickDrift()
+	a.spinScale = 1
+	a.cubeScale = 1
+	a.sizeTarget = 1
 	a.recolor()
+}
+
+func (a *app) onKey(w *glfw.Window, key glfw.Key, _ int, action glfw.Action, _ glfw.ModifierKey) {
+	if action != glfw.Press && action != glfw.Repeat {
+		return
+	}
+	switch key {
+	case glfw.KeyEscape:
+		w.SetShouldClose(true)
+	case glfw.KeyUp:
+		a.spinScale = adjustSpin(a.spinScale, true)
+	case glfw.KeyDown:
+		a.spinScale = adjustSpin(a.spinScale, false)
+	case glfw.KeyRight:
+		a.sizeTarget = adjustSize(a.sizeTarget, a.scaleCap(), true)
+	case glfw.KeyLeft:
+		a.sizeTarget = adjustSize(a.sizeTarget, a.scaleCap(), false)
+	}
+}
+
+func (a *app) scaleCap() float32 {
+	w, h := a.window.GetFramebufferSize()
+	if w <= 0 || h <= 0 {
+		return maxCubeScale(1280.0 / 720.0)
+	}
+	return maxCubeScale(float32(w) / float32(h))
+}
+
+// pickDrift starts the cube sliding diagonally. The speed stays constant;
+// only the direction flips when a corner hits the edge of the window.
+func (a *app) pickDrift() {
+	sx := 0.65 + a.rng.Float32()*0.35
+	sy := 0.65 + a.rng.Float32()*0.35
+	if a.rng.IntN(2) == 0 {
+		sx = -sx
+	}
+	if a.rng.IntN(2) == 0 {
+		sy = -sy
+	}
+	dir := norm([3]float32{sx, sy, 0})
+	const speed = 0.45
+	a.vel = [2]float32{dir[0] * speed, dir[1] * speed}
 }
 
 // pickSpin chooses a new spin direction and speed. The cube eases toward it
@@ -695,7 +749,7 @@ func (a *app) recolor() {
 	a.nextColor = time.Now().Add(3 * time.Second)
 }
 
-func (a *app) writeRotation() {
+func (a *app) writeFrame() {
 	now := time.Now()
 	dt := float32(now.Sub(a.lastFrame).Seconds())
 	a.lastFrame = now
@@ -712,7 +766,7 @@ func (a *app) writeRotation() {
 	speed := float32(math.Sqrt(float64(dot(a.omega, a.omega))))
 	if speed > 0.0001 {
 		axis := [3]float32{a.omega[0] / speed, a.omega[1] / speed, a.omega[2] / speed}
-		a.orient = qnorm(qmul(axisAngle(axis, speed*dt), a.orient))
+		a.orient = qnorm(qmul(axisAngle(axis, speed*a.spinScale*dt), a.orient))
 	}
 	if !now.Before(a.nextSpin) {
 		a.pickSpin()
@@ -721,14 +775,61 @@ func (a *app) writeRotation() {
 		a.recolor()
 	}
 
-	view := lookAt([3]float32{1.8, 1.4, 2.6}, [3]float32{}, [3]float32{0, 1, 0})
+	a.pos[0] += a.vel[0] * dt
+	a.pos[1] += a.vel[1] * dt
 	aspect := float32(a.extent.Width) / float32(a.extent.Height)
-	proj := perspective(float32(math.Pi/4), aspect, 0.1, 50)
+	if capScale := maxCubeScale(aspect); a.sizeTarget > capScale {
+		a.sizeTarget = capScale
+	}
+	a.cubeScale = approachScale(a.cubeScale, a.sizeTarget, dt)
+	a.bounce(aspect)
+
+	right, up, _ := cameraAxes()
+	shift := [3]float32{
+		right[0]*a.pos[0] + up[0]*a.pos[1],
+		right[1]*a.pos[0] + up[1]*a.pos[1],
+		right[2]*a.pos[0] + up[2]*a.pos[1],
+	}
+	model := mul(translation(shift), mul(a.orient.mat(), scaling(a.cubeScale)))
+	view := lookAt(cameraEye(), [3]float32{}, [3]float32{0, 1, 0})
+	proj := perspective(cubeFovy, aspect, cubeNear, cubeFar)
 	block := frameUniforms{
-		mvp:    mul(proj, mul(view, a.orient.mat())),
+		mvp:    mul(proj, mul(view, model)),
 		colors: a.colors,
 	}
 	vk.Memcopy(a.uniformPtr, byteSlice(unsafe.Pointer(&block), int(unsafe.Sizeof(block))))
+}
+
+// bounce puts the cube back on the edge and reverses the direction that
+// carried it there. Hitting a corner reverses both, like the old DVD logo.
+func (a *app) bounce(aspect float32) {
+	xMin, xMax, yMin, yMax := screenLimits(a.orient.mat(), a.cubeScale, aspect, cameraDistance(), cubeFovy)
+	if xMin < xMax {
+		if a.pos[0] < xMin {
+			a.pos[0] = xMin
+			if a.vel[0] < 0 {
+				a.vel[0] = -a.vel[0]
+			}
+		} else if a.pos[0] > xMax {
+			a.pos[0] = xMax
+			if a.vel[0] > 0 {
+				a.vel[0] = -a.vel[0]
+			}
+		}
+	}
+	if yMin < yMax {
+		if a.pos[1] < yMin {
+			a.pos[1] = yMin
+			if a.vel[1] < 0 {
+				a.vel[1] = -a.vel[1]
+			}
+		} else if a.pos[1] > yMax {
+			a.pos[1] = yMax
+			if a.vel[1] > 0 {
+				a.vel[1] = -a.vel[1]
+			}
+		}
+	}
 }
 
 func (a *app) recreateSwapchain() {
